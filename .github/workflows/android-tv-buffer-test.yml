@@ -1,0 +1,104 @@
+name: Android TV buffer test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/android-vod-forward-buffer]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tv-buffer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      EXPO_TV: '1'
+      VELA_ANDROID_ABI: armeabi-v7a,arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Prepare Android and native toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config
+          pipx install --force meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-37' 'build-tools;37.0.0' 'cmake;3.22.1' \
+            'ndk;27.1.12297006' 'ndk;28.2.13676358'
+      - run: bun install --frozen-lockfile
+      - name: Build native player libraries
+        run: |
+          for library in ffmpeg dovi ass; do
+            "modules/vela-player/android/$library/build.sh"
+          done
+      - name: Build standalone TV app with a disposable signing key
+        run: |
+          # Change only the runner's checkout. Leave the installed upstream app alone.
+          jq '.expo.name = "VelaBufferTest" | .expo.scheme = "velabuffertest" |
+              .expo.android.package = "app.ether.vela.buffertest"' apps/vela/app.json > "$RUNNER_TEMP/app.json"
+          mv "$RUNNER_TEMP/app.json" apps/vela/app.json
+          export VELA_ANDROID_KEYSTORE="$RUNNER_TEMP/test.p12"
+          VELA_ANDROID_STORE_PASSWORD=$(openssl rand -hex 24)
+          export VELA_ANDROID_STORE_PASSWORD
+          export VELA_ANDROID_KEY_PASSWORD="$VELA_ANDROID_STORE_PASSWORD"
+          keytool -genkeypair -keystore "$VELA_ANDROID_KEYSTORE" -storetype PKCS12 \
+            -storepass:env VELA_ANDROID_STORE_PASSWORD -alias vela-upload \
+            -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Vela Buffer Test"
+          source tools/android-env.sh
+          tools/android-tv.sh --prebuild --no-install || {
+            tail -100 "$(dirname "$GRADLE_USER_HOME")/android-gradle.log"
+            exit 1
+          }
+          cp "$(dirname "$GRADLE_USER_HOME")/gradle-build/android/VelaBufferTest/app/outputs/apk/release/app-release.apk" VelaBufferTest.apk
+      - name: Verify signature, package, TV launcher and both ARM architectures
+        run: |
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/apksigner" verify --verbose VelaBufferTest.apk
+          "$tools/aapt" dump badging VelaBufferTest.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='app.ether.vela.buffertest'" "$RUNNER_TEMP/badging"
+          "$tools/aapt" dump xmltree VelaBufferTest.apk AndroidManifest.xml > "$RUNNER_TEMP/manifest"
+          grep -F "android.intent.category.LEANBACK_LAUNCHER" "$RUNNER_TEMP/manifest"
+          for abi in armeabi-v7a arm64-v8a; do
+            grep '^native-code:' "$RUNNER_TEMP/badging" | grep -F "'$abi'"
+          done
+          unzip -tq VelaBufferTest.apk assets/index.android.bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VelaBufferTest
+          path: VelaBufferTest.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
